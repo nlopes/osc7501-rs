@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
 ### Added
 
 - `DecodedReport` with `Store::apply_decoded` and `Store::apply_decoded_with_changes`,
@@ -22,5 +24,6 @@ guidance, this was mostly built with Codex.
 
 The first place this crate will be used is in [`acdc`](https://github.com/nlopes/acdc).
 
-[Unreleased]: https://github.com/nlopes/osc7501-rs/compare/osc7501-store-v0.1.0...HEAD
+[Unreleased]: https://github.com/nlopes/osc7501-rs/compare/osc7501-store-v0.1.1...HEAD
+[0.1.1]: https://github.com/nlopes/osc7501-rs/compare/osc7501-store-v0.1.0...osc7501-store-v0.1.1
 [0.1.0]: https://github.com/nlopes/osc7501-rs/releases/tag/osc7501-store-v0.1.0
