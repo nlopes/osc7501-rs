@@ -65,6 +65,10 @@ you need.
 | [osc7501-parser](crates/osc7501-parser/README.md) | Parse reports and replies, including input split across reads |
 | [osc7501-store](crates/osc7501-store/README.md) | Keep current records for a terminal status display |
 
+If you're already embedding libghostty-vt, you only need `osc7501-store`: pass its
+program status reports to `Store::apply_decoded`.
+The [store guide](crates/osc7501-store/README.md#with-libghostty-vt) has an adapter.
+
 The producer exposes the parser as `osc7501::parser`. Add `features = ["store"]`
 to the dependency above to also use `osc7501::store`. Use `features = ["store-alloc"]`
 to construct an owned store with `Store::new(capacity)`.

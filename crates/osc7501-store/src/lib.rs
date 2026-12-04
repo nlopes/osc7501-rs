@@ -5,16 +5,18 @@
 extern crate alloc;
 
 mod change;
+mod decoded;
 mod record;
 
 pub use change::Change;
+pub use decoded::DecodedReport;
 /// Parse and validate reports before applying them to the store.
 pub use osc7501_parser as parser;
 pub use record::Record;
 
 use core::ops::{Deref, DerefMut};
 use parser::{Action, AppId, RecordId, Report, State};
-use record::StoredRecord;
+use record::{Source, StoredRecord};
 
 /// Minimum record capacity required of a conforming terminal host.
 pub const MIN_HOST_CAPACITY: usize = 64;
@@ -181,17 +183,37 @@ impl<'a> Store<'a> {
     /// Returns [`Error::Parser`] if copying or decoding a field fails. All fields
     /// are prepared before any slot mutation.
     pub fn apply(&mut self, report: Report<'_>) -> Result<(), Error> {
-        self.apply_inner(report, |_| {}, false).map(|_| ())
+        self.apply_inner(Source::Encoded(report), |_| {}, false)
+            .map(|_| ())
+    }
+
+    /// Applies a report whose text another parser already decoded, such as
+    /// libghostty-vt. Records, eviction, and clearing behave as in
+    /// [`apply`](Self::apply).
+    ///
+    /// Does not allocate or collect change notifications.
+    /// Use [`apply_decoded_with_changes`](Self::apply_decoded_with_changes)
+    /// to observe changes.
+    ///
+    /// # Errors
+    /// Returns [`Error::Parser`] with [`parser::Error::Limit`] for text over
+    /// the decoded size limits, or [`parser::Error::ControlCharacter`] for text
+    /// with C0, DEL, or C1 controls. Rejected reports, clears included,
+    /// change no records and do not affect eviction order.
+    pub fn apply_decoded(&mut self, report: DecodedReport<'_>) -> Result<(), Error> {
+        self.apply_inner(Source::Decoded(report), |_| {}, false)
+            .map(|_| ())
     }
 
     fn apply_inner(
         &mut self,
-        report: Report<'_>,
+        source: Source<'_>,
         mut on_remove: impl FnMut(Record<'_>),
         track_changes: bool,
     ) -> Result<Option<usize>, Error> {
-        let id = report.id().map(RecordId::as_str);
-        let Action::Set(state) = report.action() else {
+        source.validate()?;
+        let id = source.id().map(RecordId::as_str);
+        let Action::Set(state) = source.action() else {
             self.remove_matching(
                 |record| match id {
                     None => true,
@@ -208,7 +230,7 @@ impl<'a> Store<'a> {
             return Ok(None);
         };
 
-        let prepared = StoredRecord::prepare(state, report)?;
+        let prepared = StoredRecord::prepare(state, source)?;
         let existing = self.slots.iter().position(|slot| {
             slot.record
                 .as_ref()

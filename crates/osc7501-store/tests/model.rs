@@ -2,7 +2,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hegel::{TestCase, generators as gs};
 use osc7501_store::{
-    Change, Error, Record, Slot, Store,
+    Change, DecodedReport, Error, Record, Slot, Store,
     parser::{self, Action, AppId, Event, Kind, Progress, RecordId, Report, State, parse_body},
 };
 use std::collections::BTreeMap;
@@ -60,6 +60,50 @@ fn report(body: &[u8]) -> Result<Report<'_>, parser::Error> {
         Some(Event::Report(report)) => Ok(report),
         _ => Err(parser::Error::Framing),
     }
+}
+
+/// Applies each report as parsed or with its text decoded first.
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Encoded,
+    Decoded,
+}
+
+/// Rebuilds a parsed report from decoded text, as a libghostty-vt host would.
+fn with_decoded<T>(
+    body: &[u8],
+    apply: impl FnOnce(DecodedReport<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let report = report(body)?;
+    let decode = |text: parser::EncodedText<'_>| {
+        let mut bytes = vec![0; text.decoded_len()];
+        text.decode_into(&mut bytes).map(str::to_owned)
+    };
+    let title = report.title().map(decode).transpose()?;
+    let message = report.message().map(decode).transpose()?;
+    let mut decoded = match report.action() {
+        Action::Set(state) => DecodedReport::new(state),
+        Action::Clear => DecodedReport::clear(),
+    };
+    if let Some(id) = report.id() {
+        decoded = decoded.id(id);
+    }
+    if let Some(app) = report.app() {
+        decoded = decoded.app(app);
+    }
+    if let Some(kind) = report.kind() {
+        decoded = decoded.kind(kind);
+    }
+    if let Some(progress) = report.progress() {
+        decoded = decoded.progress(progress);
+    }
+    if let Some(title) = &title {
+        decoded = decoded.title(title);
+    }
+    if let Some(message) = &message {
+        decoded = decoded.message(message);
+    }
+    apply(decoded)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,9 +217,12 @@ impl Model {
     }
 }
 
-fn step(store: &mut Store<'_>, command: Command<'_>) -> Result<(), Error> {
+fn step(store: &mut Store<'_>, command: Command<'_>, input: Input) -> Result<(), Error> {
     match command {
-        Command::Report(body) => store.apply(report(body)?)?,
+        Command::Report(body) => match input {
+            Input::Encoded => store.apply(report(body)?)?,
+            Input::Decoded => with_decoded(body, |report| store.apply_decoded(report))?,
+        },
         Command::Prompt => store.on_prompt(),
         Command::Exit => store.on_process_exit(),
         Command::Reset => store.on_full_reset(),
@@ -222,6 +269,8 @@ fn plain_operations_match_update_order_model(tc: TestCase) {
 fn check_plain_operations(capacity: usize, commands: &[Command<'_>]) -> TestResult {
     let mut slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
     let mut borrowed = Store::from_slots(&mut slots)?;
+    let mut decoded_slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
+    let mut decoded = Store::from_slots(&mut decoded_slots)?;
     #[cfg(feature = "alloc")]
     let mut owned = Store::new(capacity)?;
     let mut model = Model {
@@ -238,11 +287,13 @@ fn check_plain_operations(capacity: usize, commands: &[Command<'_>]) -> TestResu
         .chain(probes.iter().map(|body| Command::Report(body.as_bytes())))
     {
         model.apply(command)?;
-        step(&mut borrowed, command)?;
+        step(&mut borrowed, command, Input::Encoded)?;
         check(&borrowed, &model)?;
+        step(&mut decoded, command, Input::Decoded)?;
+        check(&decoded, &model)?;
         #[cfg(feature = "alloc")]
         {
-            step(&mut owned, command)?;
+            step(&mut owned, command, Input::Encoded)?;
             check(&owned, &model)?;
         }
     }
@@ -271,7 +322,11 @@ fn visible(model: &Model) -> BTreeMap<Option<String>, View> {
         .collect()
 }
 
-fn changes(store: &mut Store<'_>, command: Command<'_>) -> Result<(Vec<Value>, Vec<View>), Error> {
+fn changes(
+    store: &mut Store<'_>,
+    command: Command<'_>,
+    input: Input,
+) -> Result<(Vec<Value>, Vec<View>), Error> {
     let mut removed = Vec::new();
     let mut sets = Vec::new();
     let receive = |change: Change<'_>| match change {
@@ -289,7 +344,14 @@ fn changes(store: &mut Store<'_>, command: Command<'_>) -> Result<(Vec<Value>, V
         _ => {}
     };
     match command {
-        Command::Report(body) => store.apply_with_changes(report(body)?, receive)?,
+        Command::Report(body) => match input {
+            Input::Encoded => store.apply_with_changes(report(body)?, receive)?,
+            Input::Decoded => {
+                with_decoded(body, |report| {
+                    store.apply_decoded_with_changes(report, receive)
+                })?;
+            }
+        },
         Command::Prompt => store.on_prompt_with_changes(receive),
         Command::Exit => store.on_process_exit_with_changes(receive),
         Command::Reset => store.on_full_reset_with_changes(receive),
@@ -310,6 +372,8 @@ fn notifications_match_independent_visible_state_differences(tc: TestCase) {
 fn check_notifications(capacity: usize, commands: &[Command<'_>]) -> TestResult {
     let mut slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
     let mut borrowed = Store::from_slots(&mut slots)?;
+    let mut decoded_slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
+    let mut decoded = Store::from_slots(&mut decoded_slots)?;
     #[cfg(feature = "alloc")]
     let mut owned = Store::new(capacity)?;
     let mut model = Model {
@@ -332,11 +396,13 @@ fn check_notifications(capacity: usize, commands: &[Command<'_>]) -> TestResult 
             .map(|(_, value)| value)
             .collect();
         let expected = (removed, sets);
-        assert_eq!(&changes(&mut borrowed, command)?, &expected);
+        assert_eq!(&changes(&mut borrowed, command, Input::Encoded)?, &expected);
         check(&borrowed, &model)?;
+        assert_eq!(&changes(&mut decoded, command, Input::Decoded)?, &expected);
+        check(&decoded, &model)?;
         #[cfg(feature = "alloc")]
         {
-            assert_eq!(&changes(&mut owned, command)?, &expected);
+            assert_eq!(&changes(&mut owned, command, Input::Encoded)?, &expected);
             check(&owned, &model)?;
         }
     }
@@ -352,6 +418,7 @@ fn unchanged_updates_and_reordered_ids_change_future_eviction() -> TestResult {
             step(
                 &mut store,
                 Command::Report(format!("state=done:id={id}").as_bytes()),
+                Input::Encoded,
             )?;
         }
         let current = sorted(store.iter().map(Value::from_record).collect());
@@ -362,7 +429,11 @@ fn unchanged_updates_and_reordered_ids_change_future_eviction() -> TestResult {
                 .collect::<Vec<_>>(),
             ["a", "b"]
         );
-        let (removed, _) = changes(&mut store, Command::Report(b"state=done:id=c"))?;
+        let (removed, _) = changes(
+            &mut store,
+            Command::Report(b"state=done:id=c"),
+            Input::Encoded,
+        )?;
         assert_eq!(removed.len(), 1);
         assert_eq!(
             removed[0].id.as_deref(),
@@ -430,6 +501,10 @@ fn check_generated_history(capacity: usize, commands: &[(u8, String)]) -> TestRe
     let mut plain = Store::from_slots(&mut slots)?;
     let mut observed_slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
     let mut observed = Store::from_slots(&mut observed_slots)?;
+    let mut decoded_slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
+    let mut decoded = Store::from_slots(&mut decoded_slots)?;
+    let mut decoded_observed_slots: Vec<_> = (0..capacity).map(|_| Slot::EMPTY).collect();
+    let mut decoded_observed = Store::from_slots(&mut decoded_observed_slots)?;
     #[cfg(feature = "alloc")]
     let mut owned = Store::new(capacity)?;
     let mut model = Model {
@@ -452,13 +527,20 @@ fn check_generated_history(capacity: usize, commands: &[(u8, String)]) -> TestRe
             .map(|(_, value)| value)
             .collect();
         let expected = (removed, sets);
-        step(&mut plain, command)?;
+        step(&mut plain, command, Input::Encoded)?;
         check(&plain, &model)?;
-        assert_eq!(changes(&mut observed, command)?, expected);
+        assert_eq!(changes(&mut observed, command, Input::Encoded)?, expected);
         check(&observed, &model)?;
+        step(&mut decoded, command, Input::Decoded)?;
+        check(&decoded, &model)?;
+        assert_eq!(
+            changes(&mut decoded_observed, command, Input::Decoded)?,
+            expected
+        );
+        check(&decoded_observed, &model)?;
         #[cfg(feature = "alloc")]
         {
-            assert_eq!(changes(&mut owned, command)?, expected);
+            assert_eq!(changes(&mut owned, command, Input::Encoded)?, expected);
             check(&owned, &model)?;
         }
     }

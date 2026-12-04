@@ -45,6 +45,114 @@ If you already use the producer, enable its `store-alloc` feature and import
 `osc7501::store` instead. Its `store` feature exposes caller-provided storage
 without enabling `alloc`.
 
+## Keep reports another parser decoded
+
+If something else already parses OSC 7501, such as libghostty-vt, build a
+`DecodedReport` from its fields and call `apply_decoded`, or
+`apply_decoded_with_changes` to observe changes. Records, eviction, and
+clearing work the same as for parsed reports:
+
+```rust
+use osc7501_store::{
+    DecodedReport, Slot, Store,
+    parser::{AppId, Kind, RecordId, State},
+};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut slots = [const { Slot::EMPTY }; 2];
+let mut store = Store::from_slots(&mut slots)?;
+let id = RecordId::new("deploy/us-east")?;
+store.apply_decoded(
+    DecodedReport::new(State::Blocked)
+        .id(id)
+        .app(AppId::new("terraform")?)
+        .kind(Kind::Permission)
+        .message("Apply 3 changes?"),
+)?;
+assert_eq!(
+    store.get(Some(id)).and_then(|record| record.message()),
+    Some("Apply 3 changes?")
+);
+# Ok(())
+# }
+```
+
+The store checks decoded text with the parser's rules. Text over the decoded
+size limits, or containing C0, DEL, or C1 controls, rejects the whole report,
+clears included, before any record changes. A kind on a state other than
+blocked, or progress outside working and blocked, is ignored.
+
+### With libghostty-vt
+
+libghostty-vt parses and validates OSC 7501 and answers support queries, but
+leaves record keeping to you. Its `OnProgramStatus` effect (libghostty-rs after
+0.2.2) delivers each report. This adapter maps one report into the store:
+
+```rust,ignore
+use libghostty_vt::effect::{ProgramStatus, ProgramStatusKind, ProgramStatusState};
+use osc7501_store::{
+    DecodedReport, Store,
+    parser::{AppId, Kind, Progress, RecordId, State},
+};
+
+/// libghostty-vt reports an absent field as empty text.
+fn present(bytes: &[u8]) -> Result<Option<&str>, std::str::Utf8Error> {
+    std::str::from_utf8(bytes).map(|text| (!text.is_empty()).then_some(text))
+}
+
+fn apply_status(
+    store: &mut Store<'_>,
+    status: ProgramStatus<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut report = match status.state()? {
+        ProgramStatusState::Clear => DecodedReport::clear(),
+        ProgramStatusState::Idle => DecodedReport::new(State::Idle),
+        ProgramStatusState::Working => DecodedReport::new(State::Working),
+        ProgramStatusState::Done => DecodedReport::new(State::Done),
+        ProgramStatusState::Blocked => DecodedReport::new(State::Blocked),
+        ProgramStatusState::Error => DecodedReport::new(State::Error),
+        // A state from a later revision: ignore the report, as the parser does.
+        _ => return Ok(()),
+    };
+    if let Some(id) = present(status.id())? {
+        report = report.id(RecordId::new(id)?);
+    }
+    if let Some(app) = present(status.app())? {
+        report = report.app(AppId::new(app)?);
+    }
+    if let Some(title) = present(status.title())? {
+        report = report.title(title);
+    }
+    if let Some(message) = present(status.message())? {
+        report = report.message(message);
+    }
+    report = match status.kind()? {
+        ProgramStatusKind::Permission => report.kind(Kind::Permission),
+        ProgramStatusKind::Question => report.kind(Kind::Question),
+        ProgramStatusKind::Auth => report.kind(Kind::Auth),
+        // None, or a kind from a later revision: absent.
+        _ => report,
+    };
+    if let Some(progress) = status.progress() {
+        report = report.progress(Progress::new(progress)?);
+    }
+    store.apply_decoded(report)?;
+    Ok(())
+}
+```
+
+Call it from `on_program_status`. A panic there aborts the process, so log
+errors instead of unwrapping them. Effect handlers must be `'static`, so use
+`Store::new` with the `alloc` feature. Some things to know:
+
+- libghostty-vt has no absent text, so an explicitly empty title or message
+  arrives as no title or message.
+- A full reset (RIS) arrives as a root clear before `OnReset`, so the store
+  needs no `on_full_reset` there. `Terminal::reset` sends no report; call
+  `on_full_reset` yourself after it.
+- Call `on_prompt` when `OnSemanticPrompt` reports a prompt start, and
+  `on_process_exit` when the attached process exits.
+
 ## Provide storage without an allocator
 
 Use the default features and supply slots with `Store::from_slots`:

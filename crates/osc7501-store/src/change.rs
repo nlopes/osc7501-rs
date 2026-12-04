@@ -1,6 +1,7 @@
 use crate::{
-    Error, MAX_RECORDS, Record, Store,
+    DecodedReport, Error, MAX_RECORDS, Record, Store,
     parser::{AppId, MAX_APP, Report},
+    record::Source,
 };
 
 /// A change to a current record or its inherited app.
@@ -65,11 +66,33 @@ impl Store<'_> {
     pub fn apply_with_changes(
         &mut self,
         report: Report<'_>,
+        on_change: impl FnMut(Change<'_>),
+    ) -> Result<(), Error> {
+        self.apply_source_with_changes(Source::Encoded(report), on_change)
+    }
+
+    /// Applies a report with already-decoded text and delivers all resulting
+    /// record and app changes, as [`apply_with_changes`](Self::apply_with_changes) does.
+    ///
+    /// # Errors
+    /// Returns the [`apply_decoded`](Self::apply_decoded) errors before any
+    /// callback or mutation.
+    pub fn apply_decoded_with_changes(
+        &mut self,
+        report: DecodedReport<'_>,
+        on_change: impl FnMut(Change<'_>),
+    ) -> Result<(), Error> {
+        self.apply_source_with_changes(Source::Decoded(report), on_change)
+    }
+
+    fn apply_source_with_changes(
+        &mut self,
+        source: Source<'_>,
         mut on_change: impl FnMut(Change<'_>),
     ) -> Result<(), Error> {
         let mut apps = [None; MAX_RECORDS];
         self.snapshot_apps(&mut apps);
-        let changed = self.apply_inner(report, |record| on_change(Change::Remove(record)), true)?;
+        let changed = self.apply_inner(source, |record| on_change(Change::Remove(record)), true)?;
         self.notify_sets(&apps, changed, &mut on_change);
         Ok(())
     }

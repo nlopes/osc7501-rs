@@ -1,10 +1,10 @@
 //! Maximum-field storage and allocation checks on a bounded thread stack.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use osc7501_store::{
-    Change, Error, MAX_RECORDS, Record, Slot, Store,
+    Change, DecodedReport, Error, MAX_RECORDS, Record, Slot, Store,
     parser::{
-        self, AppId, Decoder, Event, MAX_APP, MAX_ID, MAX_MESSAGE, MAX_SEQUENCE, MAX_TITLE,
-        RecordId, Report, State, parse_sequence,
+        self, AppId, Decoder, Event, Kind, MAX_APP, MAX_ID, MAX_MESSAGE, MAX_SEQUENCE, MAX_TITLE,
+        Progress, RecordId, Report, State, parse_sequence,
     },
 };
 use std::mem::size_of;
@@ -327,6 +327,73 @@ fn maximum_workload(slots: &mut [Slot], workload: &Workload) -> TestResult {
     assert_eq!(info.count_total, 0);
     assert_eq!(info.bytes_max, 0);
     Ok(())
+}
+
+fn decoded(workload: &Workload, index: usize) -> Result<DecodedReport<'_>, Error> {
+    let mut report = DecodedReport::new(STATES[index % STATES.len()])
+        .app(AppId::new(&workload.app)?)
+        .kind(Kind::Permission)
+        .progress(Progress::new(100)?)
+        .title(&workload.title)
+        .message(&workload.message);
+    if let Some(id) = &workload.ids[index] {
+        report = report.id(RecordId::new(id)?);
+    }
+    Ok(report)
+}
+
+fn exercise_decoded(store: &mut Store<'_>, workload: &Workload) -> Result<(), Error> {
+    for index in 0..MAX_RECORDS {
+        store.apply_decoded(decoded(workload, index)?)?;
+    }
+    check_records(store, workload)?;
+    let mut changes = 0;
+    for index in 0..MAX_RECORDS {
+        store.apply_decoded_with_changes(decoded(workload, index)?, |_| changes += 1)?;
+    }
+    assert_eq!(changes, 0);
+    let mut removals = 0;
+    store.apply_decoded_with_changes(
+        DecodedReport::new(State::Done).id(RecordId::new("extra")?),
+        only_removals(|record| {
+            assert_eq!(record.message(), Some(workload.message.as_str()));
+            removals += 1;
+        }),
+    )?;
+    assert_eq!(removals, 1);
+    let too_long = &workload.message[..MAX_TITLE + 4];
+    assert!(
+        store
+            .apply_decoded(DecodedReport::clear().title(too_long))
+            .is_err()
+    );
+    assert_eq!(store.len(), MAX_RECORDS);
+    store.apply_decoded_with_changes(DecodedReport::clear(), only_removals(|_| removals += 1))?;
+    assert_eq!(removals, MAX_RECORDS + 1);
+    assert!(store.is_empty());
+    Ok(())
+}
+
+#[test]
+fn maximum_decoded_workload_is_allocation_free_on_a_bounded_thread_stack() -> TestResult {
+    let mut slots: Vec<_> = (0..MAX_RECORDS).map(|_| Slot::EMPTY).collect();
+    let workload = Workload::new();
+    std::thread::Builder::new()
+        .name("store-decoded-resource-check".into())
+        .stack_size(STACK_SIZE)
+        .spawn(move || {
+            let mut result = Ok(());
+            let info = allocation_counter::measure(|| {
+                result = Store::from_slots(&mut slots)
+                    .and_then(|mut store| exercise_decoded(&mut store, &workload));
+            });
+            result?;
+            assert_eq!(info.count_total, 0);
+            assert_eq!(info.bytes_max, 0);
+            Ok(())
+        })?
+        .join()
+        .map_err(|_| "maximum decoded workload thread failed")?
 }
 
 #[cfg(feature = "alloc")]

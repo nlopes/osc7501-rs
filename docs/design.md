@@ -77,6 +77,14 @@ The store is the point where data becomes independent of the input. It copies
 identifiers and decodes text before changing any record. This keeps a failed
 update from removing an old record or evicting another one.
 
+Hosts that already parse OSC 7501, such as those embedding libghostty-vt, pass
+`DecodedReport` instead. `DecodedReport` cannot carry the parser's guarantees in
+its type, so the store checks its text with the same rules: decoded size limits
+and no C0, DEL, or C1 controls. It drops kind and progress on states that don't
+use them, for both inputs. Rejection happens before any record changes, clears
+included. The model tests apply every generated history through both inputs and
+expect identical records and notifications.
+
 `Store::from_slots` borrows caller-owned slots and starts empty without an
 allocator. With the optional `alloc` feature, `Store::new(capacity)` allocates
 and owns its slots. Both use the same record operations; neither creates a

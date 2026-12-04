@@ -1,7 +1,62 @@
-use crate::parser::{
-    AppId, EncodedText, Error, Kind, MAX_APP, MAX_ID, MAX_MESSAGE, MAX_TITLE, Progress, RecordId,
-    Report, State,
+use crate::{
+    DecodedReport,
+    parser::{
+        Action, AppId, EncodedText, Error, Kind, MAX_APP, MAX_ID, MAX_MESSAGE, MAX_TITLE, Progress,
+        RecordId, Report, State,
+    },
 };
+
+/// A report as parsed, with base64 text, or with text another parser decoded.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Encoded(Report<'a>),
+    Decoded(DecodedReport<'a>),
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        match self {
+            // The parser validated every field before returning the report.
+            Self::Encoded(_) => Ok(()),
+            Self::Decoded(report) => report.validate(),
+        }
+    }
+
+    pub(crate) const fn action(self) -> Action {
+        match self {
+            Self::Encoded(report) => report.action(),
+            Self::Decoded(report) => report.action,
+        }
+    }
+
+    pub(crate) const fn id(self) -> Option<RecordId<'a>> {
+        match self {
+            Self::Encoded(report) => report.id(),
+            Self::Decoded(report) => report.id,
+        }
+    }
+
+    const fn app(self) -> Option<AppId<'a>> {
+        match self {
+            Self::Encoded(report) => report.app(),
+            Self::Decoded(report) => report.app,
+        }
+    }
+
+    const fn kind(self) -> Option<Kind> {
+        match self {
+            Self::Encoded(report) => report.kind(),
+            Self::Decoded(report) => report.kind,
+        }
+    }
+
+    const fn progress(self) -> Option<Progress> {
+        match self {
+            Self::Encoded(report) => report.progress(),
+            Self::Decoded(report) => report.progress,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Text<const N: usize> {
@@ -16,15 +71,18 @@ impl<const N: usize> Text<N> {
     };
 
     fn copy(value: &str) -> Result<Self, Error> {
-        let mut text = Self {
-            bytes: [0; N],
-            length: value.len(),
-        };
-        text.bytes
+        let mut text = Self::EMPTY;
+        text.set(value)?;
+        Ok(text)
+    }
+
+    fn set(&mut self, value: &str) -> Result<(), Error> {
+        self.bytes
             .get_mut(..value.len())
             .ok_or(Error::BufferTooSmall)?
             .copy_from_slice(value.as_bytes());
-        Ok(text)
+        self.length = value.len();
+        Ok(())
     }
 
     fn decode(&mut self, value: EncodedText<'_>) -> Result<(), Error> {
@@ -50,25 +108,39 @@ pub(crate) struct StoredRecord {
 }
 
 impl StoredRecord {
-    pub(crate) fn prepare(state: State, report: Report<'_>) -> Result<Self, Error> {
+    pub(crate) fn prepare(state: State, source: Source<'_>) -> Result<Self, Error> {
         let mut prepared = Self {
             state,
-            id: report.id().map(|id| Text::copy(id.as_str())).transpose()?,
-            app: report
+            id: source.id().map(|id| Text::copy(id.as_str())).transpose()?,
+            app: source
                 .app()
                 .map(|app| Text::copy(app.as_str()))
                 .transpose()?,
             title: None,
             message: None,
-            kind: report.kind(),
-            progress: report.progress(),
+            kind: source.kind().filter(|_| state == State::Blocked),
+            progress: source
+                .progress()
+                .filter(|_| matches!(state, State::Working | State::Blocked)),
         };
-        // Decode into the prepared record to avoid large intermediate text copies.
-        if let Some(title) = report.title() {
-            prepared.title.insert(Text::EMPTY).decode(title)?;
-        }
-        if let Some(message) = report.message() {
-            prepared.message.insert(Text::EMPTY).decode(message)?;
+        // Fill the prepared record in place to avoid large intermediate text copies.
+        match source {
+            Source::Encoded(report) => {
+                if let Some(title) = report.title() {
+                    prepared.title.insert(Text::EMPTY).decode(title)?;
+                }
+                if let Some(message) = report.message() {
+                    prepared.message.insert(Text::EMPTY).decode(message)?;
+                }
+            }
+            Source::Decoded(report) => {
+                if let Some(title) = report.title {
+                    prepared.title.insert(Text::EMPTY).set(title)?;
+                }
+                if let Some(message) = report.message {
+                    prepared.message.insert(Text::EMPTY).set(message)?;
+                }
+            }
         }
         Ok(prepared)
     }

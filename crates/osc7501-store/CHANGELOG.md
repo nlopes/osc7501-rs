@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `DecodedReport` with `Store::apply_decoded` and `Store::apply_decoded_with_changes`,
+  for reports whose text another parser already decoded, such as the program
+  status effect in libghostty-vt. The store validates the text with the parser's
+  rules before changing any record.
+
 ## [0.1.0] - 2026-10-21
 
 Initial release of the crate - per my read of the spec
